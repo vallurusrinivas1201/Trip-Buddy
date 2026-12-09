@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import React from 'react';
 import { BrowserRouter, MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -9,8 +9,31 @@ import { ImageWithFallback } from '@/components/common/ImageWithFallback';
 import { formatAuthErrorMessage, supabase } from '@/lib/supabase';
 import { apiClient } from '@/lib/apiClient';
 
+const mockSupabaseConfig = vi.hoisted(() => ({ isConfigured: true }));
+
+vi.mock('@/lib/supabase', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/supabase')>();
+  return {
+    ...actual,
+    get isSupabaseConfigured() {
+      return mockSupabaseConfig.isConfigured;
+    },
+  };
+});
+
 describe('Frontend Authentication and UI Components', () => {
-  it('renders login screen with travel branding and input fields', () => {
+  let apiGetSpy: any;
+
+  beforeEach(() => {
+    mockSupabaseConfig.isConfigured = true;
+    apiGetSpy = vi.spyOn(apiClient, 'get').mockResolvedValue({ data: {} } as any);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders login screen with travel branding and input fields', async () => {
     render(
       <AuthProvider>
         <BrowserRouter>
@@ -19,13 +42,27 @@ describe('Frontend Authentication and UI Components', () => {
       </AuthProvider>
     );
 
-    expect(screen.getByText(/Your (Journey|Next Adventure) Starts Here/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Your (Journey|Next Adventure) Starts Here/i)).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/traveler@example.com/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Sign In/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Continue with Google/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Supabase configuration pending/i)).not.toBeInTheDocument();
   });
 
-  it('renders onboarding preferences screen and allows option selection', () => {
+  it('renders configuration warning banner when Supabase env vars are missing', async () => {
+    mockSupabaseConfig.isConfigured = false;
+    render(
+      <AuthProvider>
+        <BrowserRouter>
+          <LoginPage />
+        </BrowserRouter>
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText(/Supabase configuration pending/i)).toBeInTheDocument();
+  });
+
+  it('renders onboarding preferences screen and allows option selection', async () => {
     render(
       <AuthProvider>
         <BrowserRouter>
@@ -34,7 +71,7 @@ describe('Frontend Authentication and UI Components', () => {
       </AuthProvider>
     );
 
-    expect(screen.getByText(/personalize your travel experience/i)).toBeInTheDocument();
+    expect(await screen.findByText(/personalize your travel experience/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Save & Open Dashboard/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Skip for now/i })).toBeInTheDocument();
 
@@ -73,7 +110,7 @@ describe('Frontend Authentication and UI Components', () => {
 
   it('displays actionable error message on Failed to fetch and invalid credentials, and navigates on valid login', async () => {
     const signInSpy = vi.spyOn(supabase.auth, 'signInWithPassword');
-    const apiGetSpy = vi.spyOn(apiClient, 'get').mockResolvedValue({
+    apiGetSpy.mockResolvedValue({
       data: {
         user_id: 'u-1',
         email: 'traveler@example.com',
@@ -133,8 +170,5 @@ describe('Frontend Authentication and UI Components', () => {
     await waitFor(() => {
       expect(screen.getByText(/Dashboard Loaded/i)).toBeInTheDocument();
     });
-
-    signInSpy.mockRestore();
-    apiGetSpy.mockRestore();
   });
 });
