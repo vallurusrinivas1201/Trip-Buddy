@@ -82,3 +82,77 @@ def test_query_rewriting():
     assert "Kerala" in query
     assert "Nature" in query or "Adventure" in query
     assert "budget" in query
+
+
+def test_live_genai_client_embedding_and_strict_errors(monkeypatch):
+    from app.rag import embeddings
+    from app.core.config import settings
+
+    calls = []
+
+    class FakeEmbeddingObj:
+        def __init__(self, values):
+            self.values = values
+
+    class FakeResponse:
+        def __init__(self, values):
+            self.embeddings = [FakeEmbeddingObj(values)]
+
+    class FakeModels:
+        def embed_content(self, *, model, contents, config):
+            calls.append((model, contents, config.task_type, config.output_dimensionality))
+            return FakeResponse([0.01] * 768)
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+            self.models = FakeModels()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-fake-key")
+    monkeypatch.setattr(embeddings, "_HAS_GENAI", True)
+    monkeypatch.setattr(embeddings.genai, "Client", FakeClient)
+
+    doc_vec = get_embedding("Charminar heritage tour", strict=True)
+    assert len(doc_vec) == 768
+    assert calls[-1][2] == "RETRIEVAL_DOCUMENT"
+    assert calls[-1][3] == 768
+
+    q_vec, is_live = get_query_embedding_with_status("Charminar heritage")
+    assert len(q_vec) == 768
+    assert is_live is True
+    assert calls[-1][2] == "RETRIEVAL_QUERY"
+
+    # Strict mode raises when embedding dimension is wrong
+    class BadDimModels:
+        def embed_content(self, *, model, contents, config):
+            return FakeResponse([0.1] * 128)
+
+    class BadDimClient:
+        def __init__(self, api_key):
+            self.models = BadDimModels()
+
+    monkeypatch.setattr(embeddings.genai, "Client", BadDimClient)
+    with pytest.raises(RuntimeError, match="dimension mismatch"):
+        get_embedding("Charminar", strict=True)
+
+
+def test_ingest_documents_aborts_before_modifying_db_when_preflight_fails(monkeypatch):
+    import scripts.ingest_documents as ingest_mod
+    from app.core.config import settings
+
+    db_calls = []
+
+    class GuardSupabase:
+        def table(self, name):
+            db_calls.append(name)
+            raise AssertionError("Database should not be queried or deleted if preflight embedding fails!")
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-fake-key")
+    monkeypatch.setattr(ingest_mod, "get_supabase_admin_client", lambda: GuardSupabase())
+    monkeypatch.setattr(ingest_mod, "get_embedding", lambda text, strict=False: (_ for _ in ()).throw(RuntimeError("API down")))
+
+    with pytest.raises(SystemExit) as exc_info:
+        ingest_mod.ingest_all_documents()
+
+    assert exc_info.value.code == 1
+    assert db_calls == []

@@ -2,7 +2,7 @@
 CLI Ingestion Script: Seeds travel documents and generates Gemini vector embeddings
 into Supabase PostgreSQL pgvector table `travel_embeddings`.
 
-Model: gemini-embedding-001 (768 dimensions)
+Model: models/gemini-embedding-001 (768 dimensions)
 Usage:
     python backend/scripts/ingest_documents.py
 """
@@ -20,6 +20,7 @@ from app.rag.documents_data import SEED_DOCUMENTS
 from app.rag.embeddings import chunk_text, get_embedding, EMBEDDING_DIMENSION, _resolve_embedding_model
 from app.core.config import settings
 from app.core.logging import logger
+
 
 def ingest_all_documents():
     print("====================================================================")
@@ -40,19 +41,23 @@ def ingest_all_documents():
         print("    Cannot generate genuine vector embeddings for pgvector.")
         sys.exit(1)
 
-    print(f"[+] Connected to Supabase. Clearing existing embeddings to prevent model mixing...")
+    # Pre-flight verification BEFORE making any changes to travel_embeddings
+    print("[*] Running pre-flight embedding health check...")
     try:
-        # Delete existing embeddings to guarantee a fresh single-model index
-        del_res = supabase.table("travel_embeddings").delete().neq("id", "00000000-0000-0000-0000-000000000000").execute()
-        print(f"[+] Cleared existing travel_embeddings table.")
+        probe_vec = get_embedding("Trip Buddy pre-flight embedding verification", strict=True)
+        if len(probe_vec) != EMBEDDING_DIMENSION:
+            raise ValueError(f"Expected {EMBEDDING_DIMENSION} dimensions, got {len(probe_vec)}")
+        print(f"[+] Pre-flight embedding succeeded ({len(probe_vec)} dimensions).")
     except Exception as e:
-        print(f"[!] Warning clearing travel_embeddings: {e}")
+        print(f"[-] ERROR: Pre-flight embedding generation failed: {e}")
+        print("    Aborting ingestion without modifying existing travel_embeddings data.")
+        sys.exit(1)
 
     # Fetch existing travel_documents to resolve foreign key IDs
     existing_docs_res = supabase.table("travel_documents").select("id, title").execute()
     title_to_id = {r["title"].lower().strip(): r["id"] for r in (existing_docs_res.data or [])}
 
-    print(f"[+] Ingesting {len(SEED_DOCUMENTS)} core travel documents...")
+    print(f"[+] Ingesting {len(SEED_DOCUMENTS)} core travel documents safely...")
 
     total_chunks = 0
     failed_chunks = 0
@@ -62,7 +67,6 @@ def ingest_all_documents():
         doc_id = title_to_id.get(norm_title)
 
         if not doc_id:
-            # Document record does not exist in Supabase yet, insert it
             doc_id = str(uuid4())
             doc_record = {
                 "id": doc_id,
@@ -78,20 +82,21 @@ def ingest_all_documents():
             except Exception as e:
                 logger.error(f"Error inserting document '{doc['title']}': {e}")
                 print(f"    [-] Failed to insert document record: {doc['title']} ({e})")
+                failed_chunks += 1
                 continue
 
-        # Chunk and embed
+        # Generate and validate all chunk vectors for this document BEFORE touching existing DB rows
         chunks = chunk_text(doc["chunk_text"], chunk_size=500, overlap=100)
-        doc_chunk_count = 0
+        prepared_records = []
+        doc_failed = False
 
         for chunk_idx, chunk in enumerate(chunks):
             try:
-                # Use strict=True to prevent inserting fallback vectors into Supabase
                 embedding = get_embedding(chunk, strict=True)
                 if len(embedding) != EMBEDDING_DIMENSION:
                     raise ValueError(f"Expected {EMBEDDING_DIMENSION} dimensions, got {len(embedding)}")
 
-                embedding_record = {
+                prepared_records.append({
                     "id": str(uuid4()),
                     "document_id": doc_id,
                     "chunk_text": chunk,
@@ -103,24 +108,49 @@ def ingest_all_documents():
                         "chunk_index": chunk_idx,
                         "source_url": doc["source_url"]
                     }
-                }
-                supabase.table("travel_embeddings").insert(embedding_record).execute()
-                total_chunks += 1
-                doc_chunk_count += 1
-                # Small sleep to be courteous with rate limits
+                })
                 time.sleep(0.1)
             except Exception as e:
                 logger.error(f"Error embedding chunk for '{doc['title']}': {e}")
                 print(f"        [!] Embedding error on chunk {chunk_idx + 1} of '{doc['title']}': {e}")
                 failed_chunks += 1
+                doc_failed = True
+                break
 
-        print(f"    [{idx}/{len(SEED_DOCUMENTS)}] Ingested '{doc['title']}' ({doc_chunk_count} chunks embedded)")
+        if doc_failed or not prepared_records:
+            print(f"    [{idx}/{len(SEED_DOCUMENTS)}] Skipped replacing '{doc['title']}' (existing data preserved)")
+            continue
+
+        # Safe replace: fetch old IDs -> insert new verified records -> delete only old IDs
+        try:
+            old_res = supabase.table("travel_embeddings").select("id").eq("document_id", doc_id).execute()
+            old_ids = [r["id"] for r in (old_res.data or []) if r.get("id")]
+
+            supabase.table("travel_embeddings").insert(prepared_records).execute()
+
+            if old_ids:
+                supabase.table("travel_embeddings").delete().in_("id", old_ids).execute()
+
+            total_chunks += len(prepared_records)
+            print(f"    [{idx}/{len(SEED_DOCUMENTS)}] Ingested '{doc['title']}' ({len(prepared_records)} chunks embedded)")
+        except Exception as e:
+            logger.error(f"Database error storing embeddings for '{doc['title']}': {e}")
+            print(f"    [-] Database error for '{doc['title']}': {e}")
+            failed_chunks += len(prepared_records)
 
     print("====================================================================")
+    if total_chunks == 0 or failed_chunks > 0:
+        print(f"[-] Ingestion finished with errors!")
+        print(f"    Total chunks embedded into pgvector: {total_chunks}")
+        print(f"    Failed chunks: {failed_chunks}")
+        print("====================================================================")
+        sys.exit(1)
+
     print(f"[+] Ingestion complete!")
     print(f"    Total chunks embedded into pgvector: {total_chunks}")
     print(f"    Failed chunks: {failed_chunks}")
     print("====================================================================")
+
 
 if __name__ == "__main__":
     ingest_all_documents()
