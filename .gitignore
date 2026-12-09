@@ -52,3 +52,5 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.log
+!frontend/src/lib/
+!frontend/src/lib/**
