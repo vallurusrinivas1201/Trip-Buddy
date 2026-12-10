@@ -65,6 +65,28 @@ describe('Trip Companion - Unit & Formatting Tests', () => {
     expect(screen.getByText(/Higher comfort/i)).toBeInTheDocument();
   });
 
+  it('FormattedMessage handles h4-h6 headings, hashtags, unclosed pipes, and code blocks without hanging', () => {
+    const problematicMarkdown = `#### Advantages of the Budget Plan
+##### Sub-note
+###### Fine print
+#NoSpaceHashtag line
+| Unclosed pipe line
+| Single cell |
+\`\`\`
+#### inside code
+\`\`\``;
+
+    render(<FormattedMessage content={problematicMarkdown} />);
+
+    expect(screen.getByText('Advantages of the Budget Plan')).toBeInTheDocument();
+    expect(screen.getByText('Sub-note')).toBeInTheDocument();
+    expect(screen.getByText('Fine print')).toBeInTheDocument();
+    expect(screen.getByText(/#NoSpaceHashtag line/i)).toBeInTheDocument();
+    expect(screen.getByText(/\| Unclosed pipe line/i)).toBeInTheDocument();
+    expect(screen.getByText('| Single cell |')).toBeInTheDocument();
+    expect(screen.getByText('#### inside code')).toBeInTheDocument();
+  });
+
   it('getTripLifecycle correctly computes upcoming, ongoing, and completed stages', () => {
     const today = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');

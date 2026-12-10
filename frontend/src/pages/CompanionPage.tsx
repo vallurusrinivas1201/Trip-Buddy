@@ -122,6 +122,16 @@ export const CompanionPage: React.FC = () => {
   const [lastFailedQuery, setLastFailedQuery] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const tripsRef = useRef<Trip[]>([]);
+  const isMountedRef = useRef(true);
+  const sendingRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const scrollToBottom = () => {
     if (typeof messagesEndRef.current?.scrollIntoView === 'function') {
@@ -131,15 +141,33 @@ export const CompanionPage: React.FC = () => {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages, loading]);
+  }, [messages.length, loading]);
 
-  // 1. Fetch user's saved trips
+  // 1. Fetch user's saved trips once (and sync activeTrip when route tripId changes)
   useEffect(() => {
+    const existingTrips = tripsRef.current;
+    if (existingTrips.length > 0) {
+      if (tripId) {
+        const matched = existingTrips.find((t) => t.id === tripId);
+        if (matched) {
+          setActiveTrip(matched);
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
     const fetchTrips = async () => {
       setFetchingTrips(true);
       try {
-        const res = await apiClient.get<Trip[]>('/trips');
+        const res = await apiClient.get<Trip[]>('/trips', { signal: controller.signal });
+        if (cancelled) return;
         const userTrips = res.data || [];
+        tripsRef.current = userTrips;
         setTrips(userTrips);
 
         if (tripId) {
@@ -152,13 +180,22 @@ export const CompanionPage: React.FC = () => {
         } else if (userTrips.length > 0) {
           setActiveTrip(userTrips[0]);
         }
-      } catch (err) {
-        console.warn('Failed to load trips for companion mode:', err);
+      } catch (err: any) {
+        if (!cancelled && err?.name !== 'CanceledError') {
+          console.warn('Failed to load trips for companion mode:', err);
+        }
       } finally {
-        setFetchingTrips(false);
+        if (!cancelled) {
+          setFetchingTrips(false);
+        }
       }
     };
     fetchTrips();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [tripId]);
 
   // 2. Initialize or fetch conversation history when active trip changes
@@ -167,6 +204,9 @@ export const CompanionPage: React.FC = () => {
 
     setError(null);
     setLastFailedQuery(null);
+
+    const controller = new AbortController();
+    let cancelled = false;
 
     const loadTripConversation = async () => {
       const lifecycle = getTripLifecycle(activeTrip);
@@ -190,10 +230,13 @@ export const CompanionPage: React.FC = () => {
       };
 
       try {
-        const res = await apiClient.get<any[]>(`/trips/${activeTrip.id}/companion/messages`);
+        const res = await apiClient.get<any[]>(`/trips/${activeTrip.id}/companion/messages`, {
+          signal: controller.signal
+        });
+        if (cancelled) return;
         if (res.data && res.data.length > 0) {
-          const loaded: CompanionMessage[] = res.data.map((m) => ({
-            id: m.id || String(Date.now()),
+          const loaded: CompanionMessage[] = res.data.map((m, idx) => ({
+            id: m.id || `msg-${activeTrip.id}-${idx}`,
             role: m.role as 'user' | 'assistant',
             content: extractCleanMessage(m.content),
             timestamp: m.timestamp
@@ -204,12 +247,19 @@ export const CompanionPage: React.FC = () => {
         } else {
           setMessages([defaultWelcomeMsg]);
         }
-      } catch {
-        setMessages([defaultWelcomeMsg]);
+      } catch (err: any) {
+        if (!cancelled && err?.name !== 'CanceledError') {
+          setMessages([defaultWelcomeMsg]);
+        }
       }
     };
 
     loadTripConversation();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [activeTrip?.id]);
 
   // 3. Switch selected trip
@@ -225,8 +275,9 @@ export const CompanionPage: React.FC = () => {
   // 4. Send query
   const handleSend = async (queryToSend?: string) => {
     const query = (queryToSend || inputQuery).trim();
-    if (!query || !activeTrip || loading) return;
+    if (!query || !activeTrip || loading || sendingRef.current) return;
 
+    sendingRef.current = true;
     setError(null);
     setLastFailedQuery(null);
 
@@ -253,6 +304,8 @@ export const CompanionPage: React.FC = () => {
         history: recentHistory
       });
 
+      if (!isMountedRef.current) return;
+
       const cleanResponse = extractCleanMessage(res.data.response);
 
       const assistantMsg: CompanionMessage = {
@@ -266,11 +319,15 @@ export const CompanionPage: React.FC = () => {
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: any) {
+      if (!isMountedRef.current) return;
       setLastFailedQuery(query);
       const errorDetail = err.response?.data?.error?.message || err.message || 'Unable to retrieve travel companion advice. Please try again.';
       setError(errorDetail);
     } finally {
-      setLoading(false);
+      sendingRef.current = false;
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
